@@ -10,7 +10,7 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'https://opcentre.wayhallai.com',
+        target: 'https://rosendo-mackintoshed-willette.ngrok-free.dev',
         changeOrigin: true,
         secure: true,
       },

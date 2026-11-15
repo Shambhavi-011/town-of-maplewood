@@ -3,13 +3,17 @@ import http from 'node:http';
 import fs from 'node:fs';
 
 const VITE_PORT = 5173;
-const NGROK_STATIC_URL = 'https://diaper-collar-babied.ngrok-free.dev';
+const NGROK_URL = process.env.NGROK_URL || '';
 
 console.log('='.repeat(70));
-console.log('🏛️  Town of Maplewood Municipal Portal — Dev Server & Static Tunnel');
+console.log('🏛️  Town of Maplewood Municipal Portal — Dev Server & Ngrok Tunnel');
 console.log('='.repeat(70));
-console.log(`📡 Local Port:         http://localhost:${VITE_PORT}`);
-console.log(`🌐 Static Ngrok URL:   ${NGROK_STATIC_URL}`);
+console.log(`📡 Local Port:    http://localhost:${VITE_PORT}`);
+if (NGROK_URL) {
+  console.log(`🌐 Ngrok URL:     ${NGROK_URL}`);
+} else {
+  console.log('🌐 Ngrok Tunnel:  Dynamic (auto-generated URL)');
+}
 console.log('='.repeat(70));
 
 const isWindows = process.platform === 'win32';
@@ -78,9 +82,14 @@ const waitForVite = (callback, retries = 40) => {
 
 // 3. Launch Ngrok Tunnel once Vite is ready
 const startTunnel = () => {
-  console.log(`\n🔗 Connecting static ngrok tunnel to ${NGROK_STATIC_URL} ...`);
+  console.log(
+    NGROK_URL
+      ? `\n🔗 Connecting ngrok tunnel to ${NGROK_URL} ...`
+      : '\n🔗 Launching ngrok tunnel (dynamic public URL) ...'
+  );
   const ngrokBin = getNgrokCommand();
-  const cmd = `${ngrokBin} http ${VITE_PORT} --url ${NGROK_STATIC_URL} --log=stdout`;
+  const urlFlag = NGROK_URL ? ` --url ${NGROK_URL}` : '';
+  const cmd = `${ngrokBin} http ${VITE_PORT}${urlFlag} --log=stdout`;
 
   ngrok = spawn(cmd, {
     stdio: 'inherit',

@@ -1,48 +1,62 @@
 /**
  * Wayhall Public WebChat API Client
- * Connects to the WayHall AI Municipal Backend (AWS EC2 / Cloud Server).
+ * Connects to the WayHall AI Municipal Backend (Per-Organization Public Endpoint).
+ *
+ * Current Org Endpoint (Ngrok test):
+ *  https://opcentre.wayhallai.com/api/public/orgs/maplewood
+ * Production Org Endpoint:
+ *  https://opcentre.wayhallai.com/api/public/orgs/maplewood
+ *
  * Supports:
- *  - Anonymous Session Initialization (Step A)
- *  - Server-Sent Events (SSE) Streaming AI Responses (Step B)
- *  - SMS OTP Verification & Identity Linking (Step C)
+ *  - Per-Organization Anonymous Session Initialization with X-Session-Token
+ *  - Server-Sent Events (SSE) Streaming AI Responses (delta, metadata, notice, error, complete)
+ *  - Auto session re-initialization on 401
+ *  - SMS OTP Verification & Identity Linking
  */
 
 export const DEFAULT_WAYHALL_API_BASE =
-  import.meta.env.VITE_WAYHALL_API_BASE || 'https://opcentre.wayhallai.com/api';
+  import.meta.env.VITE_WAYHALL_API_BASE ||
+  'https://opcentre.wayhallai.com/api/public/orgs/maplewood';
 
 /**
- * Normalizes an API base URL so that it points cleanly to the /api root
- * whether the caller provided:
- * - https://opcentre.wayhallai.com
- * - https://opcentre.wayhallai.com/
- * - https://opcentre.wayhallai.com/api
- * - https://opcentre.wayhallai.com/api/
+ * Normalizes an API base URL so that it points cleanly to the per-organization base:
+ * e.g. https://.../api/public/orgs/maplewood
  */
 export function normalizeApiBase(base?: string): string {
-  // If running in browser over HTTPS and target is plain HTTP, route through Vite proxy to eliminate Mixed Content blocking
-  if (typeof window !== 'undefined' && window.location.protocol === 'https:' && (!base || base.startsWith('http://'))) {
-    return window.location.origin;
-  }
   let cleaned = (base || DEFAULT_WAYHALL_API_BASE).trim().replace(/\/+$/, '');
   if (!cleaned) {
-    cleaned = 'https://opcentre.wayhallai.com/api';
+    cleaned = 'https://opcentre.wayhallai.com/api/public/orgs/maplewood';
   }
-  // Strip trailing /api so we have a clean root domain, then we route via getApiUrl
-  if (cleaned.endsWith('/api')) {
-    cleaned = cleaned.slice(0, -4);
+  // Auto-complete organization root if user only provided the host or legacy /api root
+  if (!cleaned.includes('/public/orgs/')) {
+    if (cleaned.endsWith('/api')) {
+      cleaned = `${cleaned}/public/orgs/maplewood`;
+    } else {
+      cleaned = `${cleaned}/api/public/orgs/maplewood`;
+    }
   }
   return cleaned;
 }
 
+/**
+ * Resolves a full endpoint URL relative to the organization base URL.
+ * e.g. getApiUrl(base, '/chat/resident/session/')
+ * -> https://.../api/public/orgs/maplewood/chat/resident/session/
+ */
 export function getApiUrl(apiBase: string, endpointPath: string): string {
   const root = normalizeApiBase(apiBase);
-  const path = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  return `${root}${path}`;
+  let cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  // Strip redundant leading /api if passed
+  if (cleanPath.startsWith('/api/chat/')) {
+    cleanPath = cleanPath.slice(4); // leaves '/chat/...'
+  }
+  return `${root}${cleanPath}`;
 }
 
 export interface ResidentSessionResponse {
   is_anonymous: boolean;
   created: boolean;
+  session_token?: string;
   conversation: {
     id: number;
     resident_name: string;
@@ -84,6 +98,13 @@ export interface StreamDeltaEvent {
   [key: string]: unknown;
 }
 
+export interface StreamNoticeEvent {
+  notice?: string;
+  text?: string;
+  disclosure?: string;
+  [key: string]: unknown;
+}
+
 export interface StreamCompleteEvent {
   message_id?: number | string;
   status?: string;
@@ -93,41 +114,67 @@ export interface StreamCompleteEvent {
 export interface StreamQueryCallbacks {
   onMetadata?: (metadata: StreamMetadataEvent) => void;
   onDelta?: (delta: string) => void;
+  onNotice?: (notice: string) => void;
   onComplete?: (complete: StreamCompleteEvent) => void;
   onError?: (error: Error) => void;
 }
 
-const getHeaders = () => ({
-  'Content-Type': 'application/json',
-  'Accept': 'text/event-stream, application/json, */*',
-  'ngrok-skip-browser-warning': 'true',
-});
+/**
+ * Builds HTTP headers according to requirements:
+ * 1. ngrok-skip-browser-warning: 1 (Ngrok endpoints only; omitted in production)
+ * 2. X-Session-Token: sessionToken (sent on every message / authenticated call)
+ */
+export const getHeaders = (apiBase?: string, sessionToken?: string | null): Record<string, string> => {
+  const isNgrok = apiBase ? apiBase.includes('ngrok') : true;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Accept': 'text/event-stream, application/json, */*',
+  };
+
+  if (isNgrok) {
+    headers['ngrok-skip-browser-warning'] = '1';
+  }
+
+  if (sessionToken) {
+    headers['X-Session-Token'] = sessionToken;
+  }
+
+  return headers;
+};
 
 /**
  * Step A: Initialize or resume a resident session
- * Method: POST /api/chat/resident/session/
+ * Method: POST /api/public/orgs/<org>/chat/resident/session/
+ *
+ * To resume after a page reload, sends {"session_token": "..."} instead of conversation_id.
+ * Returns session_token and conversation details.
  */
 export async function initResidentSession(
   apiBase: string = DEFAULT_WAYHALL_API_BASE,
-  existingConversationId?: number | null
+  existingSessionToken?: string | null
 ): Promise<ResidentSessionResponse> {
-  const url = getApiUrl(apiBase, '/api/chat/resident/session/');
-  const body = {
+  const url = getApiUrl(apiBase, '/chat/resident/session/');
+  const body: Record<string, unknown> = {
     share_contact: false,
-    conversation_id: existingConversationId || null,
   };
+
+  if (existingSessionToken) {
+    body.session_token = existingSessionToken;
+  }
 
   console.log('[WayHall API] Initializing resident session:', { url, body });
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(apiBase, existingSessionToken),
     body: JSON.stringify(body),
   });
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => '');
-    throw new Error(`Failed to initialize session: HTTP ${response.status} ${response.statusText} ${errorText}`);
+    const err = new Error(`Failed to initialize session: HTTP ${response.status} ${response.statusText} ${errorText}`);
+    (err as unknown as { status: number }).status = response.status;
+    throw err;
   }
 
   const data: ResidentSessionResponse = await response.json();
@@ -137,37 +184,44 @@ export async function initResidentSession(
 
 /**
  * Step B: Stream questions and receive Server-Sent Events (SSE) AI responses
- * Method: POST /api/chat/conversations/{conversation_id}/stream/
+ * Method: POST /api/public/orgs/<org>/chat/conversations/{conversation_id}/stream/
+ *
+ * Sends X-Session-Token header.
+ * Dispatches SSE events: metadata, delta, notice, error, complete.
  */
 export async function streamConversationQuery(
   options: {
     apiBase?: string;
     conversationId: number;
+    sessionToken?: string | null;
     query: string;
     callbacks: StreamQueryCallbacks;
     signal?: AbortSignal;
   }
 ): Promise<string> {
   const apiBase = options.apiBase || DEFAULT_WAYHALL_API_BASE;
-  const url = getApiUrl(apiBase, `/api/chat/conversations/${options.conversationId}/stream/`);
+  const url = getApiUrl(apiBase, `/chat/conversations/${options.conversationId}/stream/`);
   const body = { query: options.query };
 
   console.log('[WayHall API] Streaming query to conversation:', {
     url,
     conversationId: options.conversationId,
+    hasSessionToken: Boolean(options.sessionToken),
     query: options.query,
   });
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(apiBase, options.sessionToken),
     body: JSON.stringify(body),
     signal: options.signal,
   });
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => '');
-    throw new Error(`Streaming query failed: HTTP ${response.status} ${response.statusText} ${errorText}`);
+    const err = new Error(`Streaming query failed: HTTP ${response.status} ${response.statusText} ${errorText}`);
+    (err as unknown as { status: number }).status = response.status;
+    throw err;
   }
 
   if (!response.body) {
@@ -227,6 +281,29 @@ export async function streamConversationQuery(
               fullAccumulatedText += deltaText;
               options.callbacks.onDelta?.(deltaText);
             }
+          } else if (currentEventType === 'notice') {
+            let noticeText = '';
+            if (typeof parsed === 'object' && parsed !== null) {
+              const obj = parsed as Record<string, unknown>;
+              noticeText = String(obj.notice ?? obj.text ?? obj.disclosure ?? obj.message ?? '');
+            } else {
+              noticeText = String(parsed);
+            }
+            if (noticeText) {
+              options.callbacks.onNotice?.(noticeText);
+            }
+          } else if (currentEventType === 'error') {
+            let errorText = '';
+            if (typeof parsed === 'object' && parsed !== null) {
+              const obj = parsed as Record<string, unknown>;
+              errorText = String(obj.error ?? obj.message ?? obj.detail ?? JSON.stringify(obj));
+            } else {
+              errorText = String(parsed);
+            }
+            if (errorText) {
+              const err = new Error(errorText);
+              options.callbacks.onError?.(err);
+            }
           } else if (currentEventType === 'complete') {
             const completeData = typeof parsed === 'object' && parsed !== null ? (parsed as StreamCompleteEvent) : {};
             options.callbacks.onComplete?.(completeData);
@@ -242,6 +319,12 @@ export async function streamConversationQuery(
               }
               if (obj.citations || obj.sourceTitle || obj.permitLink) {
                 options.callbacks.onMetadata?.(obj as StreamMetadataEvent);
+              }
+              if (obj.error) {
+                options.callbacks.onError?.(new Error(String(obj.error)));
+              }
+              if (obj.notice || obj.disclosure) {
+                options.callbacks.onNotice?.(String(obj.notice ?? obj.disclosure));
               }
             } else if (parsed) {
               receivedAnyDelta = true;
@@ -288,18 +371,19 @@ export async function streamConversationQuery(
 
 /**
  * Step C (Part 1): Request SMS OTP verification code
- * Method: POST /api/chat/sms/request-code/
+ * Method: POST /api/public/orgs/<org>/chat/sms/request-code/
  */
 export async function requestSmsCode(
   phoneNumber: string,
-  apiBase: string = DEFAULT_WAYHALL_API_BASE
+  apiBase: string = DEFAULT_WAYHALL_API_BASE,
+  sessionToken?: string | null
 ): Promise<{ success: boolean; message?: string }> {
-  const url = getApiUrl(apiBase, '/api/chat/sms/request-code/');
+  const url = getApiUrl(apiBase, '/chat/sms/request-code/');
   console.log('[WayHall API] Requesting SMS OTP code:', { url, phoneNumber });
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(apiBase, sessionToken),
     body: JSON.stringify({ phone_number: phoneNumber }),
   });
 
@@ -313,19 +397,20 @@ export async function requestSmsCode(
 
 /**
  * Step C (Part 2): Verify SMS OTP verification code
- * Method: POST /api/chat/sms/verify-code/
+ * Method: POST /api/public/orgs/<org>/chat/sms/verify-code/
  */
 export async function verifySmsCode(
   phoneNumber: string,
   code: string,
-  apiBase: string = DEFAULT_WAYHALL_API_BASE
+  apiBase: string = DEFAULT_WAYHALL_API_BASE,
+  sessionToken?: string | null
 ): Promise<{ verified: boolean; message?: string }> {
-  const url = getApiUrl(apiBase, '/api/chat/sms/verify-code/');
+  const url = getApiUrl(apiBase, '/chat/sms/verify-code/');
   console.log('[WayHall API] Verifying SMS OTP code:', { url, phoneNumber });
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(apiBase, sessionToken),
     body: JSON.stringify({ phone_number: phoneNumber, code: code.trim() }),
   });
 
@@ -339,19 +424,21 @@ export async function verifySmsCode(
 
 /**
  * Step C (Part 3): Link session to resident identity and phone
- * Method: POST /api/chat/resident/session/
+ * Method: POST /api/public/orgs/<org>/chat/resident/session/
  */
 export async function linkResidentSession(
   params: {
     conversationId: number;
     phoneNumber: string;
     residentName: string;
+    sessionToken?: string | null;
   },
   apiBase: string = DEFAULT_WAYHALL_API_BASE
 ): Promise<ResidentSessionResponse> {
-  const url = getApiUrl(apiBase, '/api/chat/resident/session/');
+  const url = getApiUrl(apiBase, '/chat/resident/session/');
   const body = {
     conversation_id: params.conversationId,
+    session_token: params.sessionToken || undefined,
     share_contact: true,
     phone_number: params.phoneNumber,
     resident_name: params.residentName,
@@ -361,7 +448,7 @@ export async function linkResidentSession(
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(apiBase, params.sessionToken),
     body: JSON.stringify(body),
   });
 
@@ -372,4 +459,3 @@ export async function linkResidentSession(
 
   return await response.json();
 }
-

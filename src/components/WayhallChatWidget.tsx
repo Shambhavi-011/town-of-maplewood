@@ -19,6 +19,7 @@ interface Message {
   text: string;
   timestamp: string;
   isStreaming?: boolean;
+  notice?: string;
   sourceTitle?: string;
   sourceUrl?: string;
   permitLink?: {
@@ -54,10 +55,18 @@ export default function WayhallChatWidget() {
 
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => {
     const saved = localStorage.getItem('wayhall_api_base');
-    if (saved && !saved.includes('ngrok-free.dev') && !saved.includes('ngrok') && !saved.includes('3.99.89.39')) {
+    if (
+      saved &&
+      saved.includes('/public/orgs/') &&
+      !saved.includes('diaper-collar-babied') &&
+      !saved.includes('3.99.89.39')
+    ) {
       return saved;
     }
     return DEFAULT_WAYHALL_API_BASE;
+  });
+  const [sessionToken, setSessionToken] = useState<string | null>(() => {
+    return localStorage.getItem('wayhall_session_token') || null;
   });
   const [conversationId, setConversationId] = useState<number | null>(() => {
     const saved = localStorage.getItem('wayhall_conversation_id');
@@ -771,7 +780,7 @@ export default function WayhallChatWidget() {
   };
 
   // Step A: Initialize Session with WayHall backend
-  const connectSession = async (customUrl?: string) => {
+  const connectSession = async (customUrl?: string, forceNew = false) => {
     if (engineMode !== 'api') {
       return;
     }
@@ -780,10 +789,15 @@ export default function WayhallChatWidget() {
     setConnectionError(null);
     try {
       console.log('[WayHall Widget] Initializing session with backend:', targetUrl);
-      const data = await initResidentSession(targetUrl, conversationId);
+      const tokenToUse = forceNew ? null : sessionToken;
+      const data = await initResidentSession(targetUrl, tokenToUse);
       if (data?.conversation?.id) {
         setConversationId(data.conversation.id);
         localStorage.setItem('wayhall_conversation_id', String(data.conversation.id));
+        if (data.session_token) {
+          setSessionToken(data.session_token);
+          localStorage.setItem('wayhall_session_token', data.session_token);
+        }
         setConnectionStatus('connected');
         setConnectionError(null);
         if (!data.is_anonymous) {
@@ -794,10 +808,21 @@ export default function WayhallChatWidget() {
           setResidentProfile(profile);
           localStorage.setItem('wayhall_resident_profile', JSON.stringify(profile));
         }
+        return { conversationId: data.conversation.id, sessionToken: data.session_token };
       } else {
         throw new Error('Unexpected response structure received from session initialization.');
       }
     } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      // If 401 when trying to resume, clear token and retry fresh
+      if (status === 401 && !forceNew) {
+        console.warn('[WayHall Widget] Session token expired (401), starting fresh session...');
+        localStorage.removeItem('wayhall_session_token');
+        localStorage.removeItem('wayhall_conversation_id');
+        setSessionToken(null);
+        setConversationId(null);
+        return await connectSession(customUrl, true);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('[WayHall Widget] Backend connection failed:', msg);
       setConnectionStatus('error');
@@ -892,7 +917,7 @@ export default function WayhallChatWidget() {
     setPhoneLoading(true);
     setPhoneError(null);
     try {
-      await requestSmsCode(phoneNumberInput.trim(), apiBaseUrl);
+      await requestSmsCode(phoneNumberInput.trim(), apiBaseUrl, sessionToken);
       setPhoneStep('otp');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to send SMS code.';
@@ -911,12 +936,13 @@ export default function WayhallChatWidget() {
     setPhoneLoading(true);
     setPhoneError(null);
     try {
-      await verifySmsCode(phoneNumberInput.trim(), smsCodeInput.trim(), apiBaseUrl);
+      await verifySmsCode(phoneNumberInput.trim(), smsCodeInput.trim(), apiBaseUrl, sessionToken);
       const linked = await linkResidentSession(
         {
           conversationId: conversationId || 0,
           phoneNumber: phoneNumberInput.trim(),
           residentName: residentNameInput.trim() || 'Resident',
+          sessionToken,
         },
         apiBaseUrl
       );
@@ -950,6 +976,7 @@ export default function WayhallChatWidget() {
           conversationId: conversationId || 0,
           phoneNumber: phoneNumberInput.trim(),
           residentName: residentNameInput.trim() || 'Resident',
+          sessionToken,
         },
         apiBaseUrl
       );
@@ -989,10 +1016,14 @@ export default function WayhallChatWidget() {
       if (data?.conversation?.id) {
         setTestResult({
           success: true,
-          message: `Connected! Created session #${data.conversation.id} ("${data.conversation.resident_name}").`,
+          message: `Connected! Created session #${data.conversation.id}${data.session_token ? ' with session token' : ''} ("${data.conversation.resident_name}").`,
         });
         setConversationId(data.conversation.id);
         localStorage.setItem('wayhall_conversation_id', String(data.conversation.id));
+        if (data.session_token) {
+          setSessionToken(data.session_token);
+          localStorage.setItem('wayhall_session_token', data.session_token);
+        }
         setConnectionStatus('connected');
         setConnectionError(null);
       } else {
@@ -1030,17 +1061,23 @@ export default function WayhallChatWidget() {
     // ── Engine Mode: Remote API Mode (DEFAULT) ──
     if (engineMode === 'api') {
       let activeConvId = conversationId;
+      let activeSessionToken = sessionToken;
 
       // 1. Ensure Session is Initialized (Step A)
-      if (!activeConvId) {
+      if (!activeConvId || !activeSessionToken) {
         setConnectionStatus('connecting');
         try {
-          console.log('[WayHall Widget] On-demand session init for query:', query);
-          const initRes = await initResidentSession(apiBaseUrl, null);
+          console.log('[WayHall Widget] Initializing session before query:', query);
+          const initRes = await initResidentSession(apiBaseUrl, activeSessionToken);
           if (initRes?.conversation?.id) {
             activeConvId = initRes.conversation.id;
+            activeSessionToken = initRes.session_token || null;
             setConversationId(activeConvId);
             localStorage.setItem('wayhall_conversation_id', String(activeConvId));
+            if (activeSessionToken) {
+              setSessionToken(activeSessionToken);
+              localStorage.setItem('wayhall_session_token', activeSessionToken);
+            }
             setConnectionStatus('connected');
             setConnectionError(null);
           } else {
@@ -1077,10 +1114,11 @@ export default function WayhallChatWidget() {
         },
       ]);
 
-      try {
-        await streamConversationQuery({
+      const executeStream = async (convId: number, token: string | null) => {
+        return await streamConversationQuery({
           apiBase: apiBaseUrl,
-          conversationId: activeConvId,
+          conversationId: convId,
+          sessionToken: token,
           query,
           callbacks: {
             onMetadata: (meta: StreamMetadataEvent) => {
@@ -1110,6 +1148,18 @@ export default function WayhallChatWidget() {
                 )
               );
             },
+            onNotice: (noticeText: string) => {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        notice: noticeText,
+                      }
+                    : m
+                )
+              );
+            },
             onComplete: () => {
               setIsTyping(false);
               setConnectionStatus('connected');
@@ -1126,7 +1176,7 @@ export default function WayhallChatWidget() {
               );
             },
             onError: (streamErr: Error) => {
-              console.warn('[WayHall API] Streaming error:', streamErr);
+              console.warn('[WayHall API] Streaming error event:', streamErr);
               setIsTyping(false);
               setConnectionStatus('error');
               setConnectionError(streamErr.message);
@@ -1136,8 +1186,8 @@ export default function WayhallChatWidget() {
                     ? {
                         ...m,
                         text: m.text?.trim()
-                          ? `${m.text}\n\n*(Stream ended with warning: ${streamErr.message})*`
-                          : `⚠️ Error streaming answer from WayHall API (${apiBaseUrl}):\n\n*${streamErr.message}*`,
+                          ? `${m.text}\n\n*(Error: ${streamErr.message})*`
+                          : `⚠️ Error from WayHall API:\n\n*${streamErr.message}*`,
                         isStreaming: false,
                       }
                     : m
@@ -1146,9 +1196,37 @@ export default function WayhallChatWidget() {
             },
           },
         });
+      };
+
+      try {
+        await executeStream(activeConvId, activeSessionToken);
         return;
       } catch (streamErr: unknown) {
+        const status = (streamErr as { status?: number })?.status;
         const streamErrMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+
+        // Without valid session token you get 401 -> start a new session and retry automatically
+        if (status === 401 || streamErrMsg.includes('401')) {
+          console.warn('[WayHall Widget] Got 401 Unauthorized during stream. Refreshing session and retrying query...');
+          localStorage.removeItem('wayhall_session_token');
+          localStorage.removeItem('wayhall_conversation_id');
+          try {
+            const freshSession = await initResidentSession(apiBaseUrl, null);
+            if (freshSession?.conversation?.id) {
+              setConversationId(freshSession.conversation.id);
+              localStorage.setItem('wayhall_conversation_id', String(freshSession.conversation.id));
+              if (freshSession.session_token) {
+                setSessionToken(freshSession.session_token);
+                localStorage.setItem('wayhall_session_token', freshSession.session_token);
+              }
+              await executeStream(freshSession.conversation.id, freshSession.session_token || null);
+              return;
+            }
+          } catch (retryErr: unknown) {
+            console.error('[WayHall Widget] Failed to re-authenticate session on 401:', retryErr);
+          }
+        }
+
         console.error('[WayHall Widget] Live stream failed:', streamErrMsg);
         setConnectionStatus('error');
         setConnectionError(streamErrMsg);
@@ -1197,6 +1275,10 @@ export default function WayhallChatWidget() {
   };
 
   const clearChat = () => {
+    localStorage.removeItem('wayhall_conversation_id');
+    localStorage.removeItem('wayhall_session_token');
+    setConversationId(null);
+    setSessionToken(null);
     setMessages([
       {
         id: `welcome-${Date.now()}`,
@@ -1413,24 +1495,31 @@ export default function WayhallChatWidget() {
                     type="text"
                     value={settingsUrlInput}
                     onChange={(e) => setSettingsUrlInput(e.target.value)}
-                    placeholder="https://opcentre.wayhallai.com/api"
+                    placeholder="https://opcentre.wayhallai.com/api/public/orgs/maplewood"
                     className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-600 rounded text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-400 font-mono"
                   />
                 </div>
 
                 {/* Quick Presets */}
-                <div className="flex items-center gap-1.5 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   <span className="text-[10px] text-slate-400">Presets:</span>
                   <button
                     type="button"
-                    onClick={() => setSettingsUrlInput('https://opcentre.wayhallai.com/api')}
-                    className="text-[10px] bg-slate-800 hover:bg-slate-700 text-emerald-300 px-2 py-0.5 rounded border border-slate-700 font-semibold"
+                    onClick={() => setSettingsUrlInput('https://opcentre.wayhallai.com/api/public/orgs/maplewood')}
+                    className="text-[10px] bg-slate-800 hover:bg-slate-700 text-amber-300 px-2 py-0.5 rounded border border-slate-700 font-semibold"
                   >
-                    Wayhall Cloud (opcentre.wayhallai.com)
+                    Ngrok Live (rosendo...ngrok-free.dev)
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSettingsUrlInput('http://localhost:8000/api')}
+                    onClick={() => setSettingsUrlInput('https://opcentre.wayhallai.com/api/public/orgs/maplewood')}
+                    className="text-[10px] bg-slate-800 hover:bg-slate-700 text-emerald-300 px-2 py-0.5 rounded border border-slate-700 font-semibold"
+                  >
+                    Production (opcentre.wayhallai.com)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsUrlInput('http://localhost:8000/api/public/orgs/maplewood')}
                     className="text-[10px] bg-slate-800 hover:bg-slate-700 text-blue-300 px-2 py-0.5 rounded border border-slate-700"
                   >
                     Localhost:8000
@@ -1669,6 +1758,12 @@ export default function WayhallChatWidget() {
                       : 'bg-white text-slate-800 border border-slate-200 rounded-tl-none'
                   }`}
                 >
+                  {msg.notice && (
+                    <div className="text-[10px] text-blue-900 bg-blue-50/90 border border-blue-200/90 rounded-md px-2 py-1 mb-2 font-medium flex items-start gap-1.5 leading-snug">
+                      <span className="shrink-0 text-blue-600 font-bold">ℹ️ AI Notice:</span>
+                      <span>{msg.notice}</span>
+                    </div>
+                  )}
                   {msg.sender === 'assistant' ? renderMessageWithLinks(msg.text) : msg.text}
                   {msg.isStreaming && (
                     <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-blue-600 animate-pulse align-middle" />
