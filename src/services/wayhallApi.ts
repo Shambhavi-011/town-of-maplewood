@@ -12,7 +12,13 @@
  *  - Server-Sent Events (SSE) Streaming AI Responses (delta, metadata, notice, error, complete)
  *  - Auto session re-initialization on 401
  *  - SMS OTP Verification & Identity Linking
+ *  - Returning-resident recognition (browser "resident key")
+ *  - Phone-code recognition, photo upload and message polling (quick replies)
+ *
+ * Privacy: never log phone numbers, verification codes, photos, session tokens or resident keys.
  */
+
+import { safeStorage } from '../lib/safeStorage';
 
 export const DEFAULT_WAYHALL_API_BASE =
   import.meta.env.VITE_WAYHALL_API_BASE ||
@@ -53,10 +59,73 @@ export function getApiUrl(apiBase: string, endpointPath: string): string {
   return `${root}${cleanPath}`;
 }
 
+/**
+ * Extracts the organization slug from the API base, e.g. ".../public/orgs/maplewood" -> "maplewood".
+ */
+export function getOrgSlug(apiBase?: string): string {
+  const match = normalizeApiBase(apiBase).match(/\/public\/orgs\/([^/?#]+)/);
+  return match ? decodeURIComponent(match[1]) : 'maplewood';
+}
+
+/**
+ * Browser "resident key" lets Wayhall recognise a returning resident on this browser.
+ * It is deliberately separate from the session token: it must survive "new chat", reloads and
+ * closing the widget, so nothing in the widget ever removes it.
+ */
+export function residentKeyStorageKey(apiBase?: string): string {
+  return `wayhall_resident:${getOrgSlug(apiBase)}`;
+}
+
+/**
+ * Error thrown by the newer endpoint helpers. `serverMessage` is the human-readable "error"
+ * text from the response body (safe to show to the resident), when the server provided one.
+ */
+export class WayhallApiError extends Error {
+  readonly status: number;
+  readonly serverMessage?: string;
+
+  constructor(status: number, message: string, serverMessage?: string) {
+    super(message);
+    this.name = 'WayhallApiError';
+    this.status = status;
+    this.serverMessage = serverMessage;
+  }
+}
+
+async function toApiError(response: Response, action: string): Promise<WayhallApiError> {
+  let serverMessage: string | undefined;
+  try {
+    const body: unknown = await response.json();
+    if (body && typeof body === 'object') {
+      const obj = body as Record<string, unknown>;
+      const candidate = obj.error ?? obj.detail;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        serverMessage = candidate.trim();
+      }
+    }
+  } catch {
+    /* non-JSON body */
+  }
+  return new WayhallApiError(
+    response.status,
+    `${action} failed: HTTP ${response.status}${serverMessage ? ` - ${serverMessage}` : ''}`,
+    serverMessage
+  );
+}
+
+/** Headers for the newer endpoints. No Content-Type here: callers add it only for JSON bodies. */
+function authHeaders(apiBase: string, sessionToken: string | null | undefined): Record<string, string> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (apiBase.includes('ngrok')) headers['ngrok-skip-browser-warning'] = '1';
+  if (sessionToken) headers['X-Session-Token'] = sessionToken;
+  return headers;
+}
+
 export interface ResidentSessionResponse {
   is_anonymous: boolean;
   created: boolean;
   session_token?: string;
+  resident_key?: string;
   conversation: {
     id: number;
     resident_name: string;
@@ -162,7 +231,17 @@ export async function initResidentSession(
     body.session_token = existingSessionToken;
   }
 
-  console.log('[WayHall API] Initializing resident session:', { url, body });
+  const keyStorageKey = residentKeyStorageKey(apiBase);
+  const residentKey = safeStorage.get(keyStorageKey);
+  if (residentKey) {
+    body.resident_key = residentKey;
+  }
+
+  console.log('[WayHall API] Initializing resident session:', {
+    url,
+    resuming: Boolean(existingSessionToken),
+    hasResidentKey: Boolean(residentKey),
+  });
 
   const response = await fetch(url, {
     method: 'POST',
@@ -178,7 +257,15 @@ export async function initResidentSession(
   }
 
   const data: ResidentSessionResponse = await response.json();
-  console.log('[WayHall API] Resident session initialized successfully:', data);
+  // The server may rotate the key, so always persist whatever it returns.
+  if (typeof data?.resident_key === 'string' && data.resident_key) {
+    safeStorage.set(keyStorageKey, data.resident_key);
+  }
+  console.log('[WayHall API] Resident session initialized successfully:', {
+    conversationId: data?.conversation?.id,
+    created: data?.created,
+    isAnonymous: data?.is_anonymous,
+  });
   return data;
 }
 
@@ -207,7 +294,7 @@ export async function streamConversationQuery(
     url,
     conversationId: options.conversationId,
     hasSessionToken: Boolean(options.sessionToken),
-    query: options.query,
+    queryLength: options.query.length,
   });
 
   const response = await fetch(url, {
@@ -379,7 +466,7 @@ export async function requestSmsCode(
   sessionToken?: string | null
 ): Promise<{ success: boolean; message?: string }> {
   const url = getApiUrl(apiBase, '/chat/sms/request-code/');
-  console.log('[WayHall API] Requesting SMS OTP code:', { url, phoneNumber });
+  console.log('[WayHall API] Requesting SMS OTP code:', { url });
 
   const response = await fetch(url, {
     method: 'POST',
@@ -406,7 +493,7 @@ export async function verifySmsCode(
   sessionToken?: string | null
 ): Promise<{ verified: boolean; message?: string }> {
   const url = getApiUrl(apiBase, '/chat/sms/verify-code/');
-  console.log('[WayHall API] Verifying SMS OTP code:', { url, phoneNumber });
+  console.log('[WayHall API] Verifying SMS OTP code:', { url });
 
   const response = await fetch(url, {
     method: 'POST',
@@ -444,7 +531,10 @@ export async function linkResidentSession(
     resident_name: params.residentName,
   };
 
-  console.log('[WayHall API] Linking resident session identity:', { url, body });
+  console.log('[WayHall API] Linking resident session identity:', {
+    url,
+    conversationId: params.conversationId,
+  });
 
   const response = await fetch(url, {
     method: 'POST',
@@ -457,5 +547,137 @@ export async function linkResidentSession(
     throw new Error(`Failed to link resident session: HTTP ${response.status} - ${errorText}`);
   }
 
+  return await response.json();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Conversation messages (polling for messages Wayhall sends on its own)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ServerChatMessage {
+  id: number | string;
+  role: string;
+  content: string;
+  created_at?: string;
+  sources?: unknown;
+  quick_replies?: string[];
+}
+
+interface ConversationRequest {
+  apiBase: string;
+  conversationId: number;
+  sessionToken: string | null;
+  signal?: AbortSignal;
+}
+
+/**
+ * GET /chat/conversations/{conversation_id}/messages/
+ * Returns the conversation's messages, normalised to a safe shape (bad entries are dropped).
+ */
+export async function fetchConversationMessages(req: ConversationRequest): Promise<ServerChatMessage[]> {
+  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/messages/`);
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: authHeaders(req.apiBase, req.sessionToken),
+    signal: req.signal,
+  });
+  if (!response.ok) throw await toApiError(response, 'Fetching messages');
+
+  const data: unknown = await response.json();
+  const list = (data as { messages?: unknown })?.messages;
+  if (!Array.isArray(list)) return [];
+
+  return list.flatMap((raw): ServerChatMessage[] => {
+    if (!raw || typeof raw !== 'object') return [];
+    const m = raw as Record<string, unknown>;
+    if (m.id === undefined || m.id === null || typeof m.role !== 'string') return [];
+    return [
+      {
+        id: m.id as number | string,
+        role: m.role,
+        content: typeof m.content === 'string' ? m.content : '',
+        created_at: typeof m.created_at === 'string' ? m.created_at : undefined,
+        sources: m.sources,
+        quick_replies: Array.isArray(m.quick_replies)
+          ? m.quick_replies.filter((q): q is string => typeof q === 'string' && q.trim() !== '')
+          : undefined,
+      },
+    ];
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Phone-code recognition ("Reported before? Use your phone number")
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface PhoneCodeSentResponse {
+  sent: boolean;
+  expires_in?: number;
+}
+
+export interface PhoneCodeCheckResponse {
+  verified: boolean;
+  recognized: boolean;
+  details?: string;
+}
+
+/** POST /chat/conversations/{conversation_id}/phone-code/  body: { phone } */
+export async function requestPhoneCode(req: ConversationRequest & { phone: string }): Promise<PhoneCodeSentResponse> {
+  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/phone-code/`);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...authHeaders(req.apiBase, req.sessionToken), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone: req.phone }),
+    signal: req.signal,
+  });
+  if (!response.ok) throw await toApiError(response, 'Sending phone code');
+  return await response.json();
+}
+
+/** POST /chat/conversations/{conversation_id}/phone-code/check/  body: { phone, code } */
+export async function checkPhoneCode(
+  req: ConversationRequest & { phone: string; code: string }
+): Promise<PhoneCodeCheckResponse> {
+  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/phone-code/check/`);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...authHeaders(req.apiBase, req.sessionToken), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone: req.phone, code: req.code }),
+    signal: req.signal,
+  });
+  if (!response.ok) throw await toApiError(response, 'Checking phone code');
+  return await response.json();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Photo upload
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const PHOTO_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif';
+export const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+
+export interface PhotoUploadResponse {
+  photo: { id: number | string; status: 'analyzed' | 'received' | 'failed' | string };
+}
+
+/**
+ * POST /chat/conversations/{conversation_id}/photos/  (multipart/form-data: photo, caption)
+ * Content-Type is intentionally NOT set so the browser adds the multipart boundary.
+ */
+export async function uploadConversationPhoto(
+  req: ConversationRequest & { photo: File; caption: string }
+): Promise<PhotoUploadResponse> {
+  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/photos/`);
+  const form = new FormData();
+  form.append('photo', req.photo, req.photo.name || 'photo');
+  form.append('caption', req.caption);
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: authHeaders(req.apiBase, req.sessionToken),
+    body: form,
+    signal: req.signal,
+  });
+  if (!response.ok) throw await toApiError(response, 'Uploading photo');
   return await response.json();
 }
