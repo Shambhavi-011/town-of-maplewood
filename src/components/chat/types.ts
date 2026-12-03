@@ -22,15 +22,6 @@ export interface Message {
     fee: string;
   };
   citations?: Citation[];
-
-  /** Server-side message id once this bubble is known to the Wayhall backend. */
-  serverId?: string;
-  /** Text actually sent to the API when it differs from what is displayed (e.g. photo-only message). */
-  sentText?: string;
-  /** Local user/streamed messages that should be matched to their server copy instead of duplicated. */
-  awaitingServerId?: boolean;
-  /** Reply buttons offered by Wayhall for this message. */
-  quickReplies?: string[];
   /** Photo attached by the resident (local object-URL preview only; never persisted). */
   photo?: {
     url: string;

@@ -10,8 +10,6 @@ interface PhoneRecognitionPanelProps {
   apiBase: string;
   /** Runs a request against the current conversation (starting/refreshing the session if needed). */
   runWithSession: <T>(fn: (session: ActiveSession) => Promise<T>) => Promise<T>;
-  /** Called once the number is confirmed so the widget can pick up any follow-up message. */
-  onVerified: () => void;
   onClose: () => void;
 }
 
@@ -31,7 +29,7 @@ function normalizePhone(raw: string): string {
  * The phone number and code live only in this component's state; nothing is logged or stored,
  * and everything is discarded when the panel closes.
  */
-export default function PhoneRecognitionPanel({ apiBase, runWithSession, onVerified, onClose }: PhoneRecognitionPanelProps) {
+export default function PhoneRecognitionPanel({ apiBase, runWithSession, onClose }: PhoneRecognitionPanelProps) {
   const [step, setStep] = useState<Step>('phone');
   const [phoneInput, setPhoneInput] = useState('');
   const [sentPhone, setSentPhone] = useState('');
@@ -125,7 +123,6 @@ export default function PhoneRecognitionPanel({ apiBase, runWithSession, onVerif
       setPhoneInput('');
       setSentPhone('');
       setStep('done');
-      onVerified();
     } catch (err) {
       if (controller.signal.aborted) return;
       const apiErr = err instanceof WayhallApiError ? err : null;

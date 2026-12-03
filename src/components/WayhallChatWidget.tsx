@@ -8,7 +8,6 @@ import {
   requestSmsCode,
   verifySmsCode,
   linkResidentSession,
-  fetchConversationMessages,
   uploadConversationPhoto,
   WayhallApiError,
   PHOTO_ACCEPT,
@@ -16,10 +15,8 @@ import {
   type StreamMetadataEvent,
 } from '../services/wayhallApi';
 import { safeStorage } from '../lib/safeStorage';
-import ChatMarkdown from './chat/ChatMarkdown';
 import { isSafeHref } from './chat/safeHref';
 import PhoneRecognitionPanel, { type ActiveSession } from './chat/PhoneRecognitionPanel';
-import { reconcileMessages, formatTime, type ReconcileOptions } from './chat/messageSync';
 import type { Language, Message, QuickPrompt } from './chat/types';
 
 const STORAGE_KEYS = {
@@ -30,8 +27,9 @@ const STORAGE_KEYS = {
   residentProfile: 'wayhall_resident_profile',
 } as const;
 
-/** How often to look for messages Wayhall sends on its own (reference numbers, reminders...). */
-const MESSAGE_POLL_INTERVAL_MS = 8000;
+const formatTime = (date: Date = new Date()): string =>
+  date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
 const PHOTO_ONLY_MESSAGE = "I've sent a photo";
 
 interface PendingPhoto {
@@ -112,11 +110,9 @@ export default function WayhallChatWidget() {
     sessionToken,
   });
   const apiBaseRef = useRef(apiBaseUrl);
-  apiBaseRef.current = apiBaseUrl;
-  const isStreamingRef = useRef(false);
-  const syncInFlightRef = useRef(false);
-  /** Conversation whose history has already been loaded once in this page. */
-  const syncedConversationRef = useRef<number | null>(null);
+  useEffect(() => {
+    apiBaseRef.current = apiBaseUrl;
+  }, [apiBaseUrl]);
   /** Object URLs for photo previews; revoked when no longer shown. */
   const objectUrlsRef = useRef<Set<string>>(new Set());
 
@@ -131,7 +127,7 @@ export default function WayhallChatWidget() {
     else safeStorage.remove(STORAGE_KEYS.sessionToken);
   };
 
-  /** Returns the current session, starting one first if needed (resident key is sent by the API layer). */
+  /** Returns the current session, starting one first if needed. */
   const ensureSession = async (): Promise<ActiveSession> => {
     const current = sessionRef.current;
     if (current.conversationId && current.sessionToken) {
@@ -163,54 +159,6 @@ export default function WayhallChatWidget() {
       return await fn(await ensureSession());
     }
   };
-
-  /**
-   * Pulls the conversation's messages and merges in anything not shown yet (messages Wayhall sent on
-   * its own, quick replies). `streamed` pins a just-finished streamed reply to its server copy.
-   */
-  const syncMessages = async (streamed?: ReconcileOptions['streamed']) => {
-    const { conversationId: convId, sessionToken: token } = sessionRef.current;
-    if (!convId || !token) return;
-    if (!streamed && (syncInFlightRef.current || isStreamingRef.current)) return;
-
-    syncInFlightRef.current = true;
-    try {
-      const serverMessages = await fetchConversationMessages({
-        apiBase: apiBaseRef.current,
-        conversationId: convId,
-        sessionToken: token,
-      });
-      // Discard if the conversation changed or a new reply started streaming meanwhile.
-      if (sessionRef.current.conversationId !== convId) return;
-      if (!streamed && isStreamingRef.current) return;
-
-      const initial = syncedConversationRef.current !== convId;
-      syncedConversationRef.current = convId;
-      setMessages((prev) => reconcileMessages(prev, serverMessages, { initial, streamed }));
-    } catch {
-      // Polling is best-effort; the next tick (or the next message sent) will try again.
-    } finally {
-      syncInFlightRef.current = false;
-    }
-  };
-
-  // Poll for new messages while the chat is open and the tab is visible.
-  useEffect(() => {
-    if (!isOpen || engineMode !== 'api' || !conversationId || !sessionToken) return;
-
-    const tick = () => {
-      if (document.visibilityState === 'visible') void syncMessages();
-    };
-    tick();
-    const interval = window.setInterval(tick, MESSAGE_POLL_INTERVAL_MS);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', tick);
-    };
-    // syncMessages reads everything else through refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, engineMode, conversationId, sessionToken, apiBaseUrl]);
 
   // Revoke any photo preview URLs when the widget unmounts.
   useEffect(() => {
@@ -995,6 +943,84 @@ export default function WayhallChatWidget() {
     }
   }, [isOpen, engineMode]);
 
+  const renderMessageWithLinks = (text: string) => {
+    if (!text) return null;
+
+    // Matches markdown [label](url) OR standalone URLs/domains (e.g. maplewoodnj.gov/recreation, https://..., /recreation, etc.)
+    const combinedRegex =
+      /(\[([^\]]+)\]\(([^)]+)\))|((?:https?:\/\/|(?:www\.)?maplewoodnj\.gov\/|(?:www\.)?mapplewood-fictional-town\.onrender\.com\/)[^\s<>"{}|\\^`]+)/gi;
+
+    const parts: React.ReactNode[] = [];
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = combinedRegex.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        parts.push(text.substring(lastIndex, match.index));
+      }
+
+      if (match[1]) {
+        // Markdown link: [label](url)
+        const label = match[2];
+        const rawUrl = match[3];
+        const normalized = normalizeMunicipalPath(rawUrl);
+        // Never put javascript:/data:/vbscript: URLs into an href; show the label as text instead.
+        if (!isSafeHref(rawUrl.trim()) || !isSafeHref(normalized)) {
+          parts.push(label);
+          lastIndex = combinedRegex.lastIndex;
+          continue;
+        }
+
+        parts.push(
+          <a
+            key={`md-link-${match.index}`}
+            href={normalized}
+            onClick={(e) => handleDirectFormClick(e, normalized)}
+            className="inline-flex items-center gap-1 font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-1.5 py-0.5 rounded transition-colors underline cursor-pointer text-[11px] my-0.5"
+            title={`Open: ${label}`}
+          >
+            <span>📋 {label}</span>
+          </a>
+        );
+      } else if (match[4]) {
+        // Plain URL or domain link
+        let rawUrl = match[4];
+        let trailingPunct = '';
+        const punctMatch = rawUrl.match(/[.,;:)!]+$/);
+        if (punctMatch) {
+          trailingPunct = punctMatch[0];
+          rawUrl = rawUrl.slice(0, -trailingPunct.length);
+        }
+
+        const normalized = normalizeMunicipalPath(rawUrl);
+
+        parts.push(
+          <a
+            key={`plain-url-${match.index}`}
+            href={normalized}
+            onClick={(e) => handleDirectFormClick(e, normalized)}
+            className="inline-flex items-center gap-1 font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-1.5 py-0.5 rounded transition-colors underline cursor-pointer text-[11px] my-0.5"
+            title={`Open link: ${rawUrl}`}
+          >
+            <span>🔗 {rawUrl}</span>
+          </a>
+        );
+
+        if (trailingPunct) {
+          parts.push(trailingPunct);
+        }
+      }
+
+      lastIndex = combinedRegex.lastIndex;
+    }
+
+    if (lastIndex < text.length) {
+      parts.push(text.substring(lastIndex));
+    }
+
+    return parts.length > 0 ? parts : text;
+  };
+
   // Step C: Send SMS OTP
   const handleRequestSmsCode = async () => {
     if (!phoneNumberInput.trim()) {
@@ -1139,8 +1165,6 @@ export default function WayhallChatWidget() {
       id: userMsgId,
       sender: 'user',
       text: hasText ? query : '',
-      sentText: apiQuery,
-      awaitingServerId: engineMode === 'api',
       timestamp: formatTime(),
       photo: photo ? { url: photo.previewUrl, status: 'uploading' } : undefined,
     };
@@ -1217,12 +1241,8 @@ export default function WayhallChatWidget() {
           text: '',
           timestamp: formatTime(),
           isStreaming: true,
-          awaitingServerId: true,
         },
       ]);
-
-      let completedMessageId: string | undefined;
-      let streamErrored = false;
 
       const executeStream = async (convId: number, token: string | null) => {
         return await streamConversationQuery({
@@ -1270,10 +1290,7 @@ export default function WayhallChatWidget() {
                 )
               );
             },
-            onComplete: (complete) => {
-              if (complete?.message_id !== undefined && complete.message_id !== null) {
-                completedMessageId = String(complete.message_id);
-              }
+            onComplete: () => {
               setIsTyping(false);
               setConnectionStatus('connected');
               setConnectionError(null);
@@ -1290,7 +1307,6 @@ export default function WayhallChatWidget() {
             },
             onError: (streamErr: Error) => {
               console.warn('[WayHall API] Streaming error event:', streamErr);
-              streamErrored = true;
               setIsTyping(false);
               setConnectionStatus('error');
               setConnectionError(streamErr.message);
@@ -1303,7 +1319,6 @@ export default function WayhallChatWidget() {
                           ? `${m.text}\n\n*(Error: ${streamErr.message})*`
                           : `⚠️ Error from WayHall API:\n\n*${streamErr.message}*`,
                         isStreaming: false,
-                        awaitingServerId: false,
                       }
                     : m
                 )
@@ -1313,7 +1328,6 @@ export default function WayhallChatWidget() {
         });
       };
 
-      isStreamingRef.current = true;
       let streamed = false;
       try {
         const active = sessionRef.current;
@@ -1347,19 +1361,11 @@ export default function WayhallChatWidget() {
                     ...m,
                     text: `⚠️ **Wayhall API Request Error**\n\nCould not stream response for conversation #${sessionRef.current.conversationId}.\nError: *${streamErrMsg}*\n\nEnsure backend URL (\`${apiBaseUrl}\`) is reachable and allows browser cross-origin requests.`,
                     isStreaming: false,
-                    awaitingServerId: false,
                   }
                 : m
             )
           );
         }
-      } finally {
-        isStreamingRef.current = false;
-      }
-
-      // 4. Re-fetch so the reply gets its quick replies (and any follow-up message shows up).
-      if (streamed) {
-        void syncMessages(streamErrored ? undefined : { localId: assistantMsgId, serverId: completedMessageId });
       }
       return;
     }
@@ -1381,12 +1387,6 @@ export default function WayhallChatWidget() {
     }, 450);
   };
 
-  /** Reply button: sends its label as if typed, and hides the buttons. */
-  const handleQuickReply = (messageId: string, label: string) => {
-    setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, quickReplies: [] } : m)));
-    void handleSendMessage(label);
-  };
-
   const handleLanguageChange = (newLang: Language) => {
     setLanguage(newLang);
     const systemNotice: Message = {
@@ -1399,9 +1399,7 @@ export default function WayhallChatWidget() {
   };
 
   const clearChat = () => {
-    // Starts a new conversation. The browser's resident key is intentionally kept.
     applySession(null, null);
-    syncedConversationRef.current = null;
     setShowPhonePanel(false);
     messages.forEach((m) => {
       if (m.photo) revokePreview(m.photo.url);
@@ -1414,9 +1412,6 @@ export default function WayhallChatWidget() {
         timestamp: formatTime(),
       },
     ]);
-    // Start the new session right away (as opening the widget does), so a returning resident is
-    // greeted ("Is this still you ...?") without having to type first.
-    void connectSession(undefined, true);
   };
 
   return (
@@ -1914,19 +1909,9 @@ export default function WayhallChatWidget() {
                       )}
                     </div>
                   )}
-                  {msg.sender === 'assistant' ? (
-                    <ChatMarkdown
-                      text={msg.text}
-                      normalizeUrl={normalizeMunicipalPath}
-                      onLinkClick={handleDirectFormClick}
-                      trailing={
-                        msg.isStreaming ? (
-                          <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-blue-600 animate-pulse align-middle" />
-                        ) : undefined
-                      }
-                    />
-                  ) : (
-                    msg.text
+                  {msg.sender === 'assistant' ? renderMessageWithLinks(msg.text) : msg.text}
+                  {msg.isStreaming && (
+                    <span className="inline-block w-1.5 h-3.5 ml-0.5 bg-blue-600 animate-pulse align-middle" />
                   )}
 
                   {/* Grounded Document Citations (from WayHall Step B metadata) */}
@@ -1984,27 +1969,6 @@ export default function WayhallChatWidget() {
                   {msg.sender === 'user' ? 'You' : 'Wayhall AI'} · {msg.timestamp}
                 </span>
 
-                {/* Reply buttons: only under the latest assistant message, until answered */}
-                {msg.sender === 'assistant' &&
-                  msg.id === messages[messages.length - 1]?.id &&
-                  !msg.isStreaming &&
-                  !isTyping &&
-                  !isUploadingPhoto &&
-                  msg.quickReplies &&
-                  msg.quickReplies.length > 0 && (
-                    <div role="group" aria-label="Suggested replies" className="mt-1.5 flex flex-wrap gap-1.5 max-w-[85%]">
-                      {msg.quickReplies.map((reply) => (
-                        <button
-                          key={reply}
-                          type="button"
-                          onClick={() => handleQuickReply(msg.id, reply)}
-                          className="bg-white hover:bg-blue-50 border border-blue-300 text-blue-900 text-[11px] font-semibold px-2.5 py-1 rounded-full transition-colors text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
-                        >
-                          {reply}
-                        </button>
-                      ))}
-                    </div>
-                  )}
               </div>
             ))}
 
@@ -2146,7 +2110,6 @@ export default function WayhallChatWidget() {
                   <PhoneRecognitionPanel
                     apiBase={apiBaseUrl}
                     runWithSession={runWithSession}
-                    onVerified={() => void syncMessages()}
                     onClose={closePhonePanel}
                   />
                 </div>

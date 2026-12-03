@@ -12,13 +12,10 @@
  *  - Server-Sent Events (SSE) Streaming AI Responses (delta, metadata, notice, error, complete)
  *  - Auto session re-initialization on 401
  *  - SMS OTP Verification & Identity Linking
- *  - Returning-resident recognition (browser "resident key")
- *  - Phone-code recognition, photo upload and message polling (quick replies)
+ *  - Phone-code recognition and photo upload
  *
- * Privacy: never log phone numbers, verification codes, photos, session tokens or resident keys.
+ * Privacy: never log phone numbers, verification codes, photos or session tokens.
  */
-
-import { safeStorage } from '../lib/safeStorage';
 
 export const DEFAULT_WAYHALL_API_BASE =
   import.meta.env.VITE_WAYHALL_API_BASE ||
@@ -57,23 +54,6 @@ export function getApiUrl(apiBase: string, endpointPath: string): string {
     cleanPath = cleanPath.slice(4); // leaves '/chat/...'
   }
   return `${root}${cleanPath}`;
-}
-
-/**
- * Extracts the organization slug from the API base, e.g. ".../public/orgs/maplewood" -> "maplewood".
- */
-export function getOrgSlug(apiBase?: string): string {
-  const match = normalizeApiBase(apiBase).match(/\/public\/orgs\/([^/?#]+)/);
-  return match ? decodeURIComponent(match[1]) : 'maplewood';
-}
-
-/**
- * Browser "resident key" lets Wayhall recognise a returning resident on this browser.
- * It is deliberately separate from the session token: it must survive "new chat", reloads and
- * closing the widget, so nothing in the widget ever removes it.
- */
-export function residentKeyStorageKey(apiBase?: string): string {
-  return `wayhall_resident:${getOrgSlug(apiBase)}`;
 }
 
 /**
@@ -125,7 +105,6 @@ export interface ResidentSessionResponse {
   is_anonymous: boolean;
   created: boolean;
   session_token?: string;
-  resident_key?: string;
   conversation: {
     id: number;
     resident_name: string;
@@ -231,16 +210,9 @@ export async function initResidentSession(
     body.session_token = existingSessionToken;
   }
 
-  const keyStorageKey = residentKeyStorageKey(apiBase);
-  const residentKey = safeStorage.get(keyStorageKey);
-  if (residentKey) {
-    body.resident_key = residentKey;
-  }
-
   console.log('[WayHall API] Initializing resident session:', {
     url,
     resuming: Boolean(existingSessionToken),
-    hasResidentKey: Boolean(residentKey),
   });
 
   const response = await fetch(url, {
@@ -257,10 +229,6 @@ export async function initResidentSession(
   }
 
   const data: ResidentSessionResponse = await response.json();
-  // The server may rotate the key, so always persist whatever it returns.
-  if (typeof data?.resident_key === 'string' && data.resident_key) {
-    safeStorage.set(keyStorageKey, data.resident_key);
-  }
   console.log('[WayHall API] Resident session initialized successfully:', {
     conversationId: data?.conversation?.id,
     created: data?.created,
@@ -550,60 +518,11 @@ export async function linkResidentSession(
   return await response.json();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Conversation messages (polling for messages Wayhall sends on its own)
-// ─────────────────────────────────────────────────────────────────────────────
-
-export interface ServerChatMessage {
-  id: number | string;
-  role: string;
-  content: string;
-  created_at?: string;
-  sources?: unknown;
-  quick_replies?: string[];
-}
-
 interface ConversationRequest {
   apiBase: string;
   conversationId: number;
   sessionToken: string | null;
   signal?: AbortSignal;
-}
-
-/**
- * GET /chat/conversations/{conversation_id}/messages/
- * Returns the conversation's messages, normalised to a safe shape (bad entries are dropped).
- */
-export async function fetchConversationMessages(req: ConversationRequest): Promise<ServerChatMessage[]> {
-  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/messages/`);
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: authHeaders(req.apiBase, req.sessionToken),
-    signal: req.signal,
-  });
-  if (!response.ok) throw await toApiError(response, 'Fetching messages');
-
-  const data: unknown = await response.json();
-  const list = (data as { messages?: unknown })?.messages;
-  if (!Array.isArray(list)) return [];
-
-  return list.flatMap((raw): ServerChatMessage[] => {
-    if (!raw || typeof raw !== 'object') return [];
-    const m = raw as Record<string, unknown>;
-    if (m.id === undefined || m.id === null || typeof m.role !== 'string') return [];
-    return [
-      {
-        id: m.id as number | string,
-        role: m.role,
-        content: typeof m.content === 'string' ? m.content : '',
-        created_at: typeof m.created_at === 'string' ? m.created_at : undefined,
-        sources: m.sources,
-        quick_replies: Array.isArray(m.quick_replies)
-          ? m.quick_replies.filter((q): q is string => typeof q === 'string' && q.trim() !== '')
-          : undefined,
-      },
-    ];
-  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
