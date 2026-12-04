@@ -50,6 +50,7 @@ export default function Layout() {
       case 'contact': return 'Contact & Town Hall';
       case 'about': return 'Town Information & Governance';
       case 'town-hall': return 'Town Information & Governance';
+      case 'privacy': return 'Privacy Policy';
       default: return part.charAt(0).toUpperCase() + part.slice(1);
     }
   };
@@ -396,6 +397,7 @@ export default function Layout() {
               <a href="/sitemap.xml" className="hover:text-slate-300" target="_blank" rel="noreferrer">sitemap.xml</a>
               <a href="/llms.txt" className="hover:text-slate-300" target="_blank" rel="noreferrer">llms.txt</a>
               <a href="/data/townData.json" className="hover:text-slate-300" target="_blank" rel="noreferrer">JSON Feed</a>
+              <NavLink to="/privacy" className="hover:text-slate-300">Privacy Policy</NavLink>
               <span>Accessibility (WCAG 2.1 AA)</span>
             </div>
           </div>

@@ -45,6 +45,7 @@ import CouncilMinutes from './pages/documents/CouncilMinutes';
 import Contact from './pages/Contact';
 import TownInformation from './pages/TownInformation';
 import Sitemap from './pages/Sitemap';
+import PrivacyPolicy from './pages/PrivacyPolicy';
 
 function App() {
   return (
@@ -103,6 +104,7 @@ function App() {
           <Route path="town-hall" element={<TownInformation />} />
           <Route path="contact" element={<Contact />} />
           <Route path="sitemap" element={<Sitemap />} />
+          <Route path="privacy" element={<PrivacyPolicy />} />
         </Route>
       </Routes>
     </BrowserRouter>

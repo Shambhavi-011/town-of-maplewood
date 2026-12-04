@@ -252,6 +252,12 @@ export default function Sitemap() {
           url: '/contact',
           desc: '123 Main Street, Mon–Fri 8:30 AM–4:30 PM, department extensions, 311 citizen queue, 24/7 emergency dispatch numbers.',
           facts: 'Phone: (555) 123-4567 · 311 · 24/7 Dispatch'
+        },
+        {
+          title: 'Privacy Policy',
+          url: '/privacy',
+          desc: 'What personal information the Town collects through the website, chat assistant and online forms, how it is used, and your rights under MFIPPA.',
+          facts: 'Questions: Municipal Clerk, ext. 110'
         }
       ]
     }

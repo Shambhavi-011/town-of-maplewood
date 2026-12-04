@@ -14,6 +14,12 @@
     <priority>0.9</priority>
   </url>
   <url>
+    <loc>https://mapplewood-fictional-town.onrender.com/privacy</loc>
+    <lastmod>2026-12-04</lastmod>
+    <changefreq>yearly</changefreq>
+    <priority>0.3</priority>
+  </url>
+  <url>
     <loc>https://mapplewood-fictional-town.onrender.com/about</loc>
     <lastmod>2026-11-01</lastmod>
     <changefreq>weekly</changefreq>
