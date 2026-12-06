@@ -12,7 +12,7 @@
  *  - Server-Sent Events (SSE) Streaming AI Responses (delta, metadata, notice, error, complete)
  *  - Auto session re-initialization on 401
  *  - SMS OTP Verification & Identity Linking
- *  - Phone-code recognition and photo upload
+ *  - Follow-up messages (GET /messages/), phone-code recognition and photo upload
  *
  * Privacy: never log phone numbers, verification codes, photos or session tokens.
  */
@@ -523,6 +523,49 @@ interface ConversationRequest {
   conversationId: number;
   sessionToken: string | null;
   signal?: AbortSignal;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Conversation messages (follow-ups the server sends after a reply)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ServerChatMessage {
+  id: string;
+  role: string;
+  content: string;
+  created_at?: string;
+}
+
+/**
+ * GET /chat/conversations/{conversation_id}/messages/
+ * Returns the conversation's messages in a safe, normalised shape (malformed entries are dropped).
+ */
+export async function fetchConversationMessages(req: ConversationRequest): Promise<ServerChatMessage[]> {
+  const url = getApiUrl(req.apiBase, `/chat/conversations/${req.conversationId}/messages/`);
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: authHeaders(req.apiBase, req.sessionToken),
+    signal: req.signal,
+  });
+  if (!response.ok) throw await toApiError(response, 'Fetching messages');
+
+  const data: unknown = await response.json();
+  const list = Array.isArray(data) ? data : (data as { messages?: unknown })?.messages;
+  if (!Array.isArray(list)) return [];
+
+  return list.flatMap((raw): ServerChatMessage[] => {
+    if (!raw || typeof raw !== 'object') return [];
+    const m = raw as Record<string, unknown>;
+    if ((typeof m.id !== 'number' && typeof m.id !== 'string') || typeof m.role !== 'string') return [];
+    return [
+      {
+        id: String(m.id),
+        role: m.role,
+        content: typeof m.content === 'string' ? m.content : '',
+        created_at: typeof m.created_at === 'string' ? m.created_at : undefined,
+      },
+    ];
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

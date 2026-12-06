@@ -9,14 +9,17 @@ import {
   verifySmsCode,
   linkResidentSession,
   uploadConversationPhoto,
+  fetchConversationMessages,
   WayhallApiError,
   PHOTO_ACCEPT,
   PHOTO_MAX_BYTES,
   type StreamMetadataEvent,
+  type ServerChatMessage,
 } from '../services/wayhallApi';
 import { safeStorage } from '../lib/safeStorage';
 import { isSafeHref } from './chat/safeHref';
 import PhoneRecognitionPanel, { type ActiveSession } from './chat/PhoneRecognitionPanel';
+import { findFollowUps, FOLLOW_UP_POLL_MS, FOLLOW_UP_WINDOW_MS, type FollowUpTurn } from './chat/followUps';
 import type { Language, Message, QuickPrompt } from './chat/types';
 
 const STORAGE_KEYS = {
@@ -31,6 +34,29 @@ const formatTime = (date: Date = new Date()): string =>
   date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 const PHOTO_ONLY_MESSAGE = "I've sent a photo";
+
+/** Chat bubble for a message the server sent on its own (shown as plain assistant text). */
+function toFollowUpBubble(m: ServerChatMessage): Message {
+  const created = m.created_at ? new Date(m.created_at) : null;
+  return {
+    id: `srv-${m.id}`,
+    sender: 'assistant',
+    text: m.content,
+    timestamp: formatTime(created && !Number.isNaN(created.getTime()) ? created : undefined),
+  };
+}
+
+/**
+ * Inserts bubbles right after `anchorId` (end of list if it is gone). Skips any already present,
+ * so it is safe inside a React state updater that StrictMode may run twice.
+ */
+function insertAfter(list: Message[], anchorId: string, bubbles: Message[]): Message[] {
+  const fresh = bubbles.filter((b) => !list.some((m) => m.id === b.id));
+  if (!fresh.length) return list;
+  const index = list.findIndex((m) => m.id === anchorId);
+  if (index === -1) return [...list, ...fresh];
+  return [...list.slice(0, index + 1), ...fresh, ...list.slice(index + 1)];
+}
 
 interface PendingPhoto {
   file: File;
@@ -158,6 +184,84 @@ export default function WayhallChatWidget() {
       applySession(null, null);
       return await fn(await ensureSession());
     }
+  };
+
+  // ── Follow-up messages: the server can send extra messages a few seconds after a reply
+  //    (e.g. the reference number of a filed report). After each reply we check for a short while. ──
+  const followUpWatchesRef = useRef<Set<AbortController>>(new Set());
+  /** Server ids already shown, so overlapping checks never add the same message twice. */
+  const shownFollowUpIdsRef = useRef<Set<string>>(new Set());
+
+  const stopFollowUpWatches = () => {
+    followUpWatchesRef.current.forEach((controller) => controller.abort());
+    followUpWatchesRef.current.clear();
+  };
+
+  useEffect(() => {
+    const watches = followUpWatchesRef.current;
+    return () => {
+      watches.forEach((controller) => controller.abort());
+      watches.clear();
+    };
+  }, []);
+
+  /**
+   * Checks the conversation every few seconds for messages sent after this turn's reply and shows
+   * them under it. Stops after FOLLOW_UP_WINDOW_MS, after a quiet check once something arrived,
+   * on 401, when a new chat starts, or when the widget unmounts.
+   */
+  const watchForFollowUps = (session: ActiveSession, turn: FollowUpTurn, replyLocalId: string) => {
+    const controller = new AbortController();
+    followUpWatchesRef.current.add(controller);
+    const deadline = Date.now() + FOLLOW_UP_WINDOW_MS;
+    let insertAfterId = replyLocalId;
+    let received = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const stop = () => {
+      clearTimeout(timer);
+      followUpWatchesRef.current.delete(controller);
+    };
+    controller.signal.addEventListener('abort', stop, { once: true });
+
+    const check = async () => {
+      let gotNew = false;
+      try {
+        const server = await fetchConversationMessages({
+          apiBase: apiBaseRef.current,
+          conversationId: session.conversationId,
+          sessionToken: session.sessionToken,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+
+        const fresh = findFollowUps(server, turn).filter((m) => !shownFollowUpIdsRef.current.has(m.id));
+        if (fresh.length) {
+          fresh.forEach((m) => shownFollowUpIdsRef.current.add(m.id));
+          const bubbles = fresh.map(toFollowUpBubble);
+          const anchorId = insertAfterId;
+          insertAfterId = bubbles[bubbles.length - 1].id;
+          setMessages((prev) => insertAfter(prev, anchorId, bubbles));
+          gotNew = true;
+          received = true;
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        // The session ended; a background check must not start a new one. Other errors: retry next tick.
+        if (isUnauthorized(err)) {
+          controller.abort();
+          return;
+        }
+      }
+
+      if ((received && !gotNew) || Date.now() + FOLLOW_UP_POLL_MS > deadline) {
+        controller.abort();
+        return;
+      }
+      timer = setTimeout(check, FOLLOW_UP_POLL_MS);
+    };
+
+    timer = setTimeout(check, FOLLOW_UP_POLL_MS);
   };
 
   // Revoke any photo preview URLs when the widget unmounts.
@@ -1244,7 +1348,14 @@ export default function WayhallChatWidget() {
         },
       ]);
 
+      // What the follow-up check needs to know about this turn.
+      let streamSession: ActiveSession | null = null;
+      let replyServerId: string | undefined;
+      let streamErrored = false;
+
       const executeStream = async (convId: number, token: string | null) => {
+        streamSession = { conversationId: convId, sessionToken: token };
+        streamErrored = false;
         return await streamConversationQuery({
           apiBase: apiBaseRef.current,
           conversationId: convId,
@@ -1290,7 +1401,10 @@ export default function WayhallChatWidget() {
                 )
               );
             },
-            onComplete: () => {
+            onComplete: (complete) => {
+              if (complete.message_id !== undefined && complete.message_id !== null) {
+                replyServerId = String(complete.message_id);
+              }
               setIsTyping(false);
               setConnectionStatus('connected');
               setConnectionError(null);
@@ -1306,6 +1420,7 @@ export default function WayhallChatWidget() {
               );
             },
             onError: (streamErr: Error) => {
+              streamErrored = true;
               console.warn('[WayHall API] Streaming error event:', streamErr);
               setIsTyping(false);
               setConnectionStatus('error');
@@ -1367,6 +1482,10 @@ export default function WayhallChatWidget() {
           );
         }
       }
+
+      if (streamed && !streamErrored && streamSession) {
+        watchForFollowUps(streamSession, { question: apiQuery, replyServerId }, assistantMsgId);
+      }
       return;
     }
 
@@ -1399,6 +1518,8 @@ export default function WayhallChatWidget() {
   };
 
   const clearChat = () => {
+    stopFollowUpWatches();
+    shownFollowUpIdsRef.current.clear();
     applySession(null, null);
     setShowPhonePanel(false);
     messages.forEach((m) => {
